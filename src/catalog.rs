@@ -18,16 +18,18 @@ macro_rules! resources { ($($key:literal, $title:literal, $group:literal, $ns:li
 }; }
 resources! {
     "overview", "Overview", "", false, ["Resources", "Healthy", "Attention"];
-    "nodes", "Nodes", "", false, ["Status", "Role", "Version"];
+    "nodes", "Nodes", "", false, ["Status", "Role", "CPU", "CPU %", "MEM", "MEM %", "Ephemeral allocatable", "Taints", "Conditions", "Metrics", "Version"];
     "namespaces", "Namespaces", "", false, ["Status"];
     "pods", "Pods", "Workloads", true, ["Status", "Containers", "Restarts", "CPU", "MEM", "Node"];
     "deployments", "Deployments", "Workloads", true, ["Ready", "Up-to-date", "Available"];
+    "replicasets", "ReplicaSets", "Workloads", true, ["Ready", "Replicas", "Revision", "Images"];
     "statefulsets", "StatefulSets", "Workloads", true, ["Ready", "Replicas", "Service"];
     "daemonsets", "DaemonSets", "Workloads", true, ["Desired", "Current", "Ready", "Available"];
     "jobs", "Jobs", "Workloads", true, ["Completions", "Duration", "Status"];
     "cronjobs", "CronJobs", "Workloads", true, ["Schedule", "Suspend", "Active", "Last schedule"];
     "services", "Services", "Network", true, ["Type", "Cluster IP", "Ports"];
     "ingresses", "Ingresses", "Network", true, ["Class", "Hosts", "Address"];
+    "endpointslices", "EndpointSlices", "Network", true, ["Service", "Address type", "Ready", "Ports"];
     "endpoints", "Endpoints", "Network", true, ["Addresses"];
     "networkpolicies", "NetworkPolicies", "Network", true, ["Pod selector", "Policy types"];
     "configmaps", "ConfigMaps", "Config", true, ["Keys"];
@@ -195,6 +197,13 @@ pub fn fixtures(cluster: &str, resource: Resource) -> Vec<Row> {
             cells.extend(resource.fields.iter().map(|field| match *field {
                 "CPU" => Cell::formatted(n * 15, format!("{}m", n * 15)),
                 "MEM" => Cell::formatted(n * 70, format!("{}Mi", n * 70)),
+                "CPU %" | "MEM %" => Cell::formatted(n, format!("{n}%")),
+                "Ephemeral allocatable" => Cell::formatted(80 << 30, "80Gi".into()),
+                "Taints" => Cell::text("—"),
+                "Conditions" => Cell::text(if healthy { "—" } else { "DiskPressure True" }),
+                "Metrics" => Cell::text("Available"),
+                "Address type" => Cell::text("IPv4"),
+                "Images" => Cell::text("api:1.4"),
                 "Addresses" => Cell::number(n + 1),
                 "Ready" | "Containers" | "Completions" => {
                     Cell::formatted(ready, format!("{ready}/{replicas}"))

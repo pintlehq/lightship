@@ -1,7 +1,7 @@
 //! Retained multi-Pod log viewer. Each stream checks the Pod UID before opening.
 use super::*;
 use gpui::component::{
-    Selectable,
+    Disableable, Selectable,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
 };
@@ -14,9 +14,24 @@ struct Source {
     container: String,
     job: Option<backend::Job<String>>,
     tail: String,
+    error: Option<String>,
+    history: crate::log_tools::History,
+}
+impl Source {
+    fn options(&self) -> backend::LogOptions {
+        backend::LogOptions {
+            container: self.container.clone(),
+            follow: true,
+            timestamps: true,
+            previous: false,
+        }
+    }
 }
 pub struct Logs {
     sources: Vec<Source>,
+    scroll: gpui::ScrollHandle,
+    anchor: Option<gpui::Pixels>,
+    download: Entity<crate::log_tools::Download>,
     backend: Arc<backend::Backend>,
     cluster: String,
     search: Entity<InputState>,
@@ -53,6 +68,8 @@ impl Logs {
                     name,
                     job: None,
                     tail: String::new(),
+                    error: None,
+                    history: Default::default(),
                 }
             })
             .collect();
@@ -64,20 +81,32 @@ impl Logs {
                 timer.timer(Duration::from_millis(150)).await;
                 if owner
                     .update(cx, |p: &mut Self, cx| {
-                        if p.paused {
-                            return;
-                        }
+                        let mut change = crate::log_tools::restore_anchor(&p.scroll, &mut p.anchor);
                         let limit = (512 * 1024 / p.sources.len().max(1)).max(1);
-                        let mut change = false;
+
                         for source in &mut p.sources {
+                            if source.history.poll(&mut source.tail) {
+                                p.anchor = Some(p.scroll.max_offset().y);
+                                change = true;
+                            }
                             if let Some(result) = source.job.as_mut().and_then(backend::Job::take) {
-                                let text =
-                                    result.unwrap_or_else(|e| format!("Logs unavailable · {e}"));
+                                let text = match result {
+                                    Ok(text) => text,
+                                    Err(reason) => {
+                                        source.error = Some(reason);
+                                        source.job = None;
+                                        change = true;
+                                        continue;
+                                    }
+                                };
                                 let mut start = text.len().saturating_sub(limit);
                                 while !text.is_char_boundary(start) {
                                     start += 1;
                                 }
-                                source.tail = backend::presentation::plain_log(&text[start..]);
+                                if crate::log_tools::at_bottom(&p.scroll) {
+                                    p.scroll.scroll_to_bottom();
+                                }
+                                source.tail = text[start..].to_string();
                                 change = true;
                                 if source.job.as_ref().is_some_and(backend::Job::finished) {
                                     source.job = None;
@@ -94,7 +123,12 @@ impl Logs {
                 }
             }
         });
+        let download = crate::log_tools::Download::new(cx);
+        cx.observe(&download, |_, _, cx| cx.notify()).detach();
         let mut page = Self {
+            download,
+            anchor: None,
+            scroll: gpui::ScrollHandle::new(),
             sources,
             backend,
             cluster,
@@ -110,6 +144,9 @@ impl Logs {
         page
     }
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        for s in &mut self.sources {
+            s.history.cancel();
+        }
         if self.sources.iter().any(|s| s.job.is_some()) {
             for s in &mut self.sources {
                 s.job = None;
@@ -118,19 +155,31 @@ impl Logs {
             cx.notify();
         }
     }
+    fn older(&mut self, cx: &mut Context<Self>) {
+        let limit = 4 * 1024 * 1024 / self.sources.len().max(1);
+        if !self.sources.iter().any(|s| s.history.available(&s.tail)) {
+            return;
+        }
+        self.paused = true;
+        for s in &mut self.sources {
+            s.job = None;
+            if s.history.available(&s.tail) {
+                s.history.start(
+                    &self.backend,
+                    &self.cluster,
+                    (s.pod.clone(), s.options()),
+                    limit,
+                );
+            }
+        }
+        cx.notify();
+    }
     fn start(&mut self) {
         for s in &mut self.sources {
             if s.job.is_none() {
-                s.job = Some(self.backend.logs(
-                    &self.cluster,
-                    s.pod.clone(),
-                    backend::LogOptions {
-                        container: s.container.clone(),
-                        follow: true,
-                        timestamps: true,
-                        previous: false,
-                    },
-                ));
+                s.history = Default::default();
+                s.error = None;
+                s.job = Some(self.backend.logs(&self.cluster, s.pod.clone(), s.options()));
             }
         }
         self.paused = false;
@@ -182,6 +231,23 @@ impl Render for Logs {
                     .gap_2()
                     .p_2()
                     .child(format!("Logs · {} Pods", self.sources.len()))
+                    .child(
+                        Button::new("older-combined-logs")
+                            .small()
+                            .label("Load older")
+                            .disabled(!self.sources.iter().any(|s| s.history.available(&s.tail)))
+                            .on_click(cx.listener(|p, _, _, cx| p.older(cx))),
+                    )
+                    .child(crate::log_tools::Download::controls(
+                        &self.download,
+                        self.backend.clone(),
+                        self.cluster.clone(),
+                        self.sources
+                            .iter()
+                            .map(|s| (s.pod.clone(), s.options()))
+                            .collect(),
+                        cx,
+                    ))
                     .child(
                         Button::new("pause-streams")
                             .small()
@@ -268,6 +334,21 @@ impl Render for Logs {
                             }),
                     ),
             )
+            .children(
+                self.sources
+                    .iter()
+                    .filter(|s| !s.history.status.is_empty())
+                    .map(|s| {
+                        div()
+                            .px_2()
+                            .child(format!("{} · {}", s.name, s.history.status))
+                    }),
+            )
+            .children(self.sources.iter().filter_map(|s| {
+                s.error
+                    .as_ref()
+                    .map(|e| div().px_2().child(format!("{} · {e}", s.name)))
+            }))
             .when(self.find, |d| d.child(Input::new(&self.search)))
             .child(
                 div()
@@ -276,9 +357,15 @@ impl Render for Logs {
                     .min_h_0()
                     .p_3()
                     .overflow_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_scroll(cx.listener(|p, event, _, cx| {
+                        if crate::log_tools::near_top(&p.scroll, event) {
+                            p.older(cx)
+                        }
+                    }))
                     .when(!self.wrap, |d| d.whitespace_nowrap())
                     .font_family(cx.theme().mono_font_family.clone())
-                    .child(text),
+                    .child(backend::presentation::plain_log(&text)),
             )
     }
 }

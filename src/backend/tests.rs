@@ -720,3 +720,217 @@ fn related_pod_forbidden_and_replaced_log_targets_do_not_start_streams() {
     );
     assert_eq!(streams.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn service_slices_are_scoped_and_pod_links_check_replacement() {
+    let svc = json!({"metadata":{"name":"api","namespace":"apps","uid":"svc"}});
+    let seed = svc.clone();
+    let backend = mock_backend(move |request| {
+        let path = request.uri().path();
+        if path.ends_with("/services/api") {
+            return (200, svc.to_string());
+        }
+        if path.ends_with("/pods/api-0") {
+            return (
+                200,
+                json!({"metadata":{"name":"api-0","namespace":"apps","uid":"replacement"}})
+                    .to_string(),
+            );
+        }
+        assert_eq!(
+            path,
+            "/apis/discovery.k8s.io/v1/namespaces/apps/endpointslices"
+        );
+        assert!(
+            request
+                .uri()
+                .query()
+                .unwrap()
+                .contains("labelSelector=kubernetes.io%2Fservice-name%3Dapi")
+        );
+        let slice = json!({"metadata":{"name":"one","namespace":"apps","labels":{"kubernetes.io/service-name":"api"}},"addressType":"IPv6","ports":[{"port":8443,"protocol":"TCP"}],"endpoints":[
+            {"addresses":["::1"],"targetRef":{"kind":"Pod","name":"api-0","uid":"original"}},
+            {"addresses":["::2"],"conditions":{"ready":false},"targetRef":{"kind":"Pod","namespace":"other","name":"p"}},
+            {"addresses":["::3"],"conditions":{"ready":true}}]});
+        let mut other = slice.clone();
+        other["metadata"]["labels"]["kubernetes.io/service-name"] = json!("other");
+        (200, json!({"items":[slice,other]}).to_string())
+    });
+    let view = await_result(&mut backend.relations("test", "services", seed.clone())).unwrap();
+    assert_eq!(view.groups.len(), 1);
+    let slice = &view.groups[0];
+    assert!(slice.label.contains("2/3 ready") && slice.label.contains("8443/TCP"));
+    assert!(slice.members[1].pod.is_none() && slice.members[2].pod.is_none());
+    let resolved =
+        await_result(&mut backend.resolve_pod("test", slice.members[0].pod.clone().unwrap()));
+    assert!(resolved.unwrap_err().contains("replaced"));
+    for (code, expected) in [(403, "Forbidden"), (404, "unavailable")] {
+        let svc = seed.clone();
+        let denied = mock_backend(move |r| {
+            if r.uri().path().ends_with("/services/api") {
+                (200, svc.to_string())
+            } else {
+                (
+                    code,
+                    json!({"kind":"Status","status":"Failure","code":code}).to_string(),
+                )
+            }
+        });
+        assert!(
+            await_result(&mut denied.relations("test", "services", seed.clone()))
+                .err()
+                .unwrap()
+                .contains(expected)
+        );
+    }
+}
+
+#[test]
+fn deployment_rollback_matches_template_and_controller_chain() {
+    fn meta(name: &str, owner: &str) -> Value {
+        json!({"name":name,"uid":name,"namespace":"apps","ownerReferences":[{"uid":owner,"controller":true}]})
+    }
+    let template =
+        json!({"metadata":{"labels":{"app":"api"}},"spec":{"containers":[{"image":"api:v1"}]}});
+    let dep = json!({"metadata":meta("deploy",""),"spec":{"replicas":2,"template":template},"status":{"conditions":[{"reason":"ProgressDeadlineExceeded","type":"Progressing","status":"False"}]}});
+    let seed = dep.clone();
+    let backend = mock_backend(move |r| {
+        let object = match r.uri().path() {
+            "/apis/apps/v1/namespaces/apps/deployments/deploy" => dep.clone(),
+            "/apis/apps/v1/namespaces/apps/replicasets" => {
+                let mut active =
+                    json!({"metadata":meta("old","deploy"),"spec":{"template":template}});
+                active["spec"]["template"]["metadata"]["labels"]["pod-template-hash"] =
+                    json!("older");
+                let mut prev = active.clone();
+                prev["metadata"] = meta("new", "deploy");
+                prev["spec"]["template"]["spec"]["containers"][0]["image"] = json!("api:v2");
+                let mut orphan = active.clone();
+                orphan["metadata"] = meta("orphan", "something-else");
+                json!({"items":[active,prev,orphan]})
+            }
+            "/api/v1/namespaces/apps/pods" => {
+                let other = json!({"metadata":{"name":"foreign","namespace":"other","ownerReferences":[{"uid":"old","controller":true}]}});
+                json!({"items":[{"metadata":meta("mine","old")},other,{"metadata":meta("unowned","no-rs")}]})
+            }
+            _ => panic!("unexpected request"),
+        };
+        (200, object.to_string())
+    });
+    let data = await_result(&mut backend.relations("test", "deployments", seed)).unwrap();
+    assert!(
+        data.summary
+            .iter()
+            .any(|s| s.contains("ProgressDeadlineExceeded"))
+    );
+    assert_eq!(data.groups.len(), 2);
+    let current = data
+        .groups
+        .iter()
+        .find(|g| g.label.contains("Current"))
+        .unwrap();
+    assert_eq!(current.object["metadata"]["name"], "old");
+    assert_eq!(current.members.len(), 1);
+    assert!(current.members[0].label.contains("mine"));
+}
+
+#[test]
+fn history_is_bounded_but_export_keeps_full_sources_and_previous_container() {
+    let line = "แอป started successfully\n";
+    let payload = line.repeat(50000);
+    let body = payload.clone();
+    let backend = mock_backend(move |r| {
+        if r.uri().path().ends_with("/log") {
+            let query = r.uri().query().unwrap();
+            assert!(
+                query.contains("follow=false")
+                    && query.contains("previous=true")
+                    && query.contains("container=worker")
+            );
+            if query.contains("tailLines") {
+                assert!(query.contains("tailLines=2000"));
+                return (200, line.repeat(2000));
+            }
+            return (200, body.clone());
+        }
+        let name = r.uri().path().rsplit('/').next().unwrap();
+        (
+            200,
+            json!({"metadata":{"name":name,"namespace":"apps","uid":name}}).to_string(),
+        )
+    });
+    let pod = |name: &str| json!({"metadata":{"namespace":"apps","name":name,"uid":name}});
+    let options = LogOptions {
+        container: "worker".into(),
+        previous: true,
+        follow: true,
+        timestamps: false,
+    };
+    let page = await_result(&mut backend.log_page("test", pod("one"), options.clone(), 2000, 1024))
+        .unwrap();
+    assert!(page.capped && page.text.len() <= 1024 && page.text.starts_with(line));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output.log");
+    await_result(&mut backend.export_logs(
+        "test",
+        vec![(pod("one"), options.clone()), (pod("two"), options)],
+        path.clone(),
+    ))
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("=== apps/one/worker ===\n{payload}\n=== apps/two/worker ===\n{payload}")
+    );
+}
+
+#[test]
+fn cancelling_export_or_losing_access_keeps_destination_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logs");
+    std::fs::write(&path, "original").unwrap();
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    let backend = mock_backend(move |r| {
+        if r.uri().path().ends_with("/two/log") {
+            entered.send(()).unwrap();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            return (
+                403,
+                json!({"kind":"Status","code":403,"status":"Failure"}).to_string(),
+            );
+        }
+        if r.uri().path().ends_with("/one/log") {
+            return (200, "sensitive log line\n".repeat(40000));
+        }
+        let name = r.uri().path().rsplit('/').next().unwrap();
+        (200, json!({"metadata":{"uid":name}}).to_string())
+    });
+    let sources = ["one", "two"].map(|name| {
+        (
+            json!({"metadata":{"uid":name,"name":name,"namespace":"apps"}}),
+            LogOptions {
+                container: "main".into(),
+                ..Default::default()
+            },
+        )
+    });
+    let job = backend.export_logs("test", sources.to_vec(), path.clone());
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(job);
+    release.send(()).unwrap();
+    let start = std::time::Instant::now();
+    while std::fs::read_dir(dir.path()).unwrap().count() != 1 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut failed = backend.export_logs("test", sources.to_vec(), path.clone());
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    release.send(()).unwrap();
+    assert!(await_result(&mut failed).unwrap_err().contains("Forbidden"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

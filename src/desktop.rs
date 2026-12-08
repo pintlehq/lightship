@@ -1,47 +1,11 @@
 use super::*;
 use gpui::component::{
     Disableable, Selectable, TitleBar,
-    dialog::{Dialog, DialogEntrance},
     input::{Input, InputState},
-    resizable::{h_resizable, resizable_panel, v_resizable},
 };
 use gpui::{Bounds, WindowBounds, WindowOptions, point, size};
-use pintle_gpui_kit::{components::frame_resize_handle_appearance, theme::tokens::WORKBENCH_GAP};
-
-pub(super) fn open_dialog(
-    window: &mut Window,
-    cx: &mut App,
-    build: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
-) {
-    window.open_dialog(cx, move |dialog, window, cx| {
-        build(dialog.entrance(DialogEntrance::None), window, cx)
-    });
-}
-
-pub fn install_theme(cx: &mut App) {
-    let mut options = theme::ThemeOptions::default();
-    for config in [&mut options.light, &mut options.dark] {
-        let dark = config.mode.is_dark();
-        config.font_family = Some("JetBrains Mono".into());
-        let c = &mut config.colors;
-        macro_rules! paint { ($l:literal,$d:literal; $($field:ident),+) => {$(c.$field=Some(if dark {$d} else {$l}.into());)+} }
-        paint!("#ffffff","#0f0f11";background,list,list_even,tab_active,button);
-        paint!("#fafafa","#141417";sidebar,title_bar,status_bar,tab,table_head,table_foot,list_head);
-        paint!("#d4d4d8","#303036";tab_bar);
-        paint!("#ffffff","#19191c";table,table_even,group_box,description_list_label);
-        paint!("#ffffff","#1c1c1f";popover);
-        paint!("#09090b","#fafafa";foreground,button_foreground,sidebar_foreground,popover_foreground,group_box_foreground);
-        paint!("#1e40af","#93c5fd";tab_active_foreground);
-        paint!("#3f3f46","#c2c2cc";muted_foreground,table_head_foreground,tab_foreground);
-        paint!("#e4e4e7","#27272a";border,sidebar_border,table_row_border,title_bar_border,status_bar_border);
-        paint!("#e4e4e7","#303036";list_active,table_active,sidebar_accent,button_active);
-        paint!("#f4f4f5","#222226";list_hover,table_hover,button_hover,muted,accent,secondary);
-        paint!("#18181b","#fafafa";primary,button_primary,sidebar_primary,link,caret,list_active_border,table_active_border);
-        paint!("#fafafa","#18181b";primary_foreground,button_primary_foreground,sidebar_primary_foreground);
-        paint!("#18181b","#d4d4d8";ring);
-    }
-    theme::install(options, cx);
-}
+pub(super) use chrome::open_dialog;
+pub use theme::install_desktop as install_theme;
 
 pub fn set_appearance(value: &str, window: &Window, cx: &mut App) {
     theme::set_mode(
@@ -266,46 +230,12 @@ impl Lightship {
                 .child(self.workspace.clone())
                 .into_any_element()
         };
-        // Put half the gutter on each side so the resize handle sits at its center.
-        let half_gap = WORKBENCH_GAP / 2.;
         let main = if panel_visible {
-            v_resizable("lightship-panels")
-                .with_state(&self.panel_size)
-                .with_handle_appearance(frame_resize_handle_appearance())
-                .child(resizable_panel().child(div().size_full().pb(half_gap).child(editor)))
-                .child(
-                    resizable_panel()
-                        .fixed()
-                        .size(px(280.) + half_gap)
-                        .size_range(
-                            (px(110.) + half_gap)
-                                ..(window.viewport_size().height * 0.65 + half_gap),
-                        )
-                        .child(div().size_full().pt(half_gap).child(self.panel(cx))),
-                )
-                .into_any_element()
-        } else {
-            editor
-        };
-        let body = if sidebar_visible {
-            h_resizable("lightship-columns")
-                .with_state(&self.sidebar_size)
-                .with_handle_appearance(frame_resize_handle_appearance())
-                .child(
-                    resizable_panel()
-                        .fixed()
-                        .size(px(280.) + half_gap)
-                        .size_range(
-                            (px(200.) + half_gap)
-                                ..((window.viewport_size().width * 0.5).min(px(600.)) + half_gap),
-                        )
-                        .child(div().size_full().pr(half_gap).child(sidebar)),
-                )
-                .child(resizable_panel().child(div().size_full().pl(half_gap).child(main)))
-                .into_any_element()
-        } else {
-            main
-        };
+            chrome::lower_pane("lightship-panels",&self.panel_size,editor,self.panel(cx),window)
+        } else {editor};
+        let body=if sidebar_visible {
+            chrome::sidebar_pane("lightship-columns",&self.sidebar_size,sidebar,main,window)
+        } else {main};
         let terminals = self.sessions.read(cx).terminal_count();
         let status = div()
             .id("workspace-status")

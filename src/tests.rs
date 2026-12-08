@@ -1395,15 +1395,15 @@ fn capture_desktop_fixtures() {
                 (handle, app)
             });
             for screen in [
-                "start", "Overview", "Pods", "detail", "manage", "add", "settings", "terminal",
-                "split",
+                "start", "Overview", "Nodes", "Pods", "detail", "rollout", "slices", "manage",
+                "add", "settings", "terminal", "split",
             ] {
                 h.update_window(handle, |_, w, cx| {
                     if w.has_active_dialog(cx) {
                         w.close_dialog(cx);
                     }
                     match screen {
-                        "Overview" | "Pods" => {
+                        "Overview" | "Nodes" | "Pods" => {
                             if screen == "Overview" {
                                 app.read(cx).navigation.clone().update(cx, |nav, cx| {
                                     nav.toggle_node(&"e2e".into(), cx);
@@ -1421,7 +1421,7 @@ fn capture_desktop_fixtures() {
                                 .workspace
                                 .clone()
                                 .update(cx, |ws, cx| ws.open(doc, OpenMode::Permanent, w, cx));
-                            if screen == "Pods" {
+                            if screen=="Nodes" {seed(&active_page(&app,cx),cx);} else if screen == "Pods" {
                                 let page = active_page(&app, cx);
                                 if let Some(file) = std::env::var_os("LIGHTSHIP_REFERENCE_PODS") {
                                     let pods: Vec<serde_json::Value> =
@@ -1487,6 +1487,30 @@ fn capture_desktop_fixtures() {
                             });
                             active_detail(&app, cx).update(cx, |p, cx| {
                                 p.set_test_detail(object, serde_json::json!({"items":[]}), cx)
+                            });
+                        }
+                        "rollout" | "slices" => {
+                            use serde_json::json;
+                            let svc=screen=="slices";
+                            let key=if svc {"services"} else {"deployments"};
+                            let mut parent=deployment_detail();
+                            let pod=json!({"metadata":{"uid":"pod","namespace":"apps","name":"api-7d85b-2xrk9","ownerReferences":[{"uid":"rs","controller":true}]},"spec":{"containers":[{"name":"main"}]},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}});
+                            parent["spec"]["template"]["spec"]["containers"][0]["image"]=json!("api:1.4.2");
+                            if svc {parent["kind"]=json!("Service");parent["apiVersion"]=json!("v1");}
+                            let object=parent.clone();
+                            let backend=backend::tests::mock_backend(move|r|{
+                                let v=match r.uri().path(){
+                                    path if path.ends_with("/api")=>parent.clone(),
+                                    path if path.ends_with("/endpointslices")=>json!({"items":[{"metadata":{"name":"api-k26b9","namespace":"apps","labels":{"kubernetes.io/service-name":"api"}},"ports":[{"port":8080}],"addressType":"IPv4","endpoints":[{"addresses":["10.20.0.9"],"conditions":{"ready":true},"targetRef":{"kind":"Pod","name":"api-7d85b-2xrk9","uid":"pod"}},{"addresses":["10.20.0.6"],"conditions":{"ready":false,"terminating":true}}]}]}),
+                                    path if path.ends_with("/replicasets")=>json!({"items":[{"metadata":{"uid":"rs","name":"api-7d85b","namespace":"apps","annotations":{"deployment.kubernetes.io/revision":"3"},"ownerReferences":[{"uid":"deployment-uid","controller":true}]},"spec":{"template":parent["spec"]["template"],"replicas":2},"status":{"readyReplicas":1}}]}),
+                                    _=>json!({"items":[pod]})
+                                };(200,v.to_string())
+                            });
+                            let data=backend::tests::await_result(&mut backend.relations("test",key,object.clone())).unwrap();
+                            app.update(cx,|p,cx|p.open_resource(&Inspect{cluster:"e2e".into(),key:key.into(),object:object.clone()},w,cx));
+                            active_detail(&app,cx).update(cx,|p,cx|{
+                                p.set_test_detail(object,json!({"items":[]}),cx);
+                                p.set_test_relations(data,cx);
                             });
                         }
                         "split" => {

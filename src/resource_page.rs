@@ -9,6 +9,7 @@ use gpui::component::{
     menu::{DropdownMenu, PopupMenuItem},
     popover::{Popover, PopoverState},
     table::{Column, ColumnSort, TableDelegate, TableState},
+    tooltip::Tooltip,
 };
 use gpui::{prelude::*, *};
 use pintle_gpui_kit::{
@@ -28,6 +29,7 @@ pub struct Rows {
     pub visible: Vec<usize>,
     pub query: String,
     phase: Option<String>,
+    node_metrics: Result<crate::backend::overview::NodeMetrics, String>,
     metrics: crate::backend::overview::PodUsage,
     pub namespaces: BTreeSet<String>,
     pub selected: HashSet<String>,
@@ -52,6 +54,7 @@ impl Rows {
             rows,
             visible: vec![],
             phase: None,
+            node_metrics: Err("Waiting for metrics".into()),
             metrics: Default::default(),
             query: String::new(),
             namespaces: BTreeSet::new(),
@@ -116,6 +119,66 @@ impl Rows {
         }
     }
     fn apply_metrics(&mut self) {
+        if self.resource.key == "nodes" {
+            let columns = self.resource.columns();
+            for row in &mut self.rows {
+                let node = &self.objects[&row.id];
+                let sample = self
+                    .node_metrics
+                    .as_ref()
+                    .map_err(String::as_str)
+                    .and_then(|m| m.get(&row.name).ok_or("No sample for this Node"));
+                let mut problems = Vec::new();
+                let sample = sample.map_err(str::to_string).and_then(|m| {
+                    crate::backend::overview::sample_time(node, m, chrono::Utc::now()).map(|_| m)
+                });
+                if let Err(reason) = &sample {
+                    problems.push(reason.clone());
+                }
+                for (field, label, pct, factor, unit) in [
+                    ("cpu", "CPU", "CPU %", 1000., "m"),
+                    ("memory", "MEM", "MEM %", 1. / 1048576., "Mi"),
+                ] {
+                    let col = columns.iter().position(|c| *c == label).unwrap();
+                    let percent = columns.iter().position(|c| *c == pct).unwrap();
+                    row.cells[col] = catalog::Cell::text("—");
+                    row.cells[percent] = catalog::Cell::text("—");
+                    if let Ok(metric) = &sample {
+                        if let Ok(n) = crate::backend::overview::quantity(&metric["usage"][field]) {
+                            row.cells[col] = catalog::Cell::formatted(
+                                if field == "cpu" {
+                                    (n * 1e9) as u64
+                                } else {
+                                    n as u64
+                                },
+                                format!("{:.0}{unit}", n * factor),
+                            );
+                            if let Ok(total) = crate::backend::overview::quantity(
+                                &node["status"]["allocatable"][field],
+                            ) && total > 0.
+                            {
+                                let p = n / total * 100.;
+                                row.cells[percent] = catalog::Cell::formatted(
+                                    (p * 1000.) as u64,
+                                    format!("{p:.1}%"),
+                                );
+                            } else {
+                                problems.push(format!("Missing or invalid allocatable {field}"));
+                            }
+                        } else {
+                            problems.push(format!("Invalid {field} sample"));
+                        }
+                    }
+                }
+                row.cells[columns.iter().position(|c| *c == "Metrics").unwrap()] =
+                    catalog::Cell::text(if problems.is_empty() {
+                        "Available".into()
+                    } else {
+                        problems.join(" · ")
+                    });
+            }
+            return;
+        }
         if self.resource.key != "pods" {
             return;
         }
@@ -218,7 +281,8 @@ impl TableDelegate for Rows {
                 "Status" | "Containers" => 120.,
                 "Restarts" => 95.,
                 "CPU" | "MEM" | "Age" => 78.,
-                "Node" => 175.,
+                "Node" | "Ephemeral allocatable" => 175.,
+                "Metrics" | "Conditions" | "Taints" => 200.,
                 _ => 125.,
             }))
             .min_width(px(70.))
@@ -470,6 +534,28 @@ impl TableDelegate for Rows {
                 record.id
             )))
             .test_support()
+            .when(
+                self.resource.key == "nodes"
+                    && matches!(
+                        label,
+                        "CPU" | "CPU %" | "MEM" | "MEM %" | "Metrics" | "Conditions" | "Taints"
+                    ),
+                |d| {
+                    let tip = if value == "—" && matches!(label, "CPU" | "CPU %" | "MEM" | "MEM %")
+                    {
+                        let metrics = self
+                            .resource
+                            .columns()
+                            .iter()
+                            .position(|c| *c == "Metrics")
+                            .unwrap();
+                        record.cells[metrics].text.clone()
+                    } else {
+                        value.clone()
+                    };
+                    d.tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
+                },
+            )
             .on_click(move |_, _, cx| {
                 if let Some(object) = &object {
                     panel.update(cx, |panel, cx| {
@@ -536,6 +622,7 @@ pub struct ResourcePage {
     action_focus: [FocusHandle; 5],
     backend: Arc<Backend>,
     job: Job<Snapshot>,
+    node_job: Option<Job<crate::backend::overview::NodeMetrics>>,
     metrics_job: Option<Job<crate::backend::overview::PodUsage>>,
     next_metrics: std::time::Instant,
     title: String,
@@ -631,6 +718,27 @@ impl ResourcePage {
                                 );
                             }
                         }
+                        if this.table.read(cx).delegate().resource.key == "nodes" {
+                            if let Some(result) = this.node_job.as_mut().and_then(Job::take) {
+                                this.node_job = None;
+                                this.next_metrics =
+                                    std::time::Instant::now() + Duration::from_secs(15);
+                                this.table.update(cx, |table, cx| {
+                                    let rows = table.delegate_mut();
+                                    rows.node_metrics = result;
+                                    rows.apply_metrics();
+                                    rows.rebuild();
+                                    cx.notify();
+                                });
+                            } else if this.node_job.is_none()
+                                && std::time::Instant::now() >= this.next_metrics
+                            {
+                                this.node_job = Some(
+                                    this.backend
+                                        .node_metrics(&this.table.read(cx).delegate().cluster),
+                                );
+                            }
+                        }
                         let cluster = this.table.read(cx).delegate().cluster.clone();
                         let mutation_revision = this.backend.mutation_revision(&cluster);
                         if this.seen_mutation_revision != mutation_revision {
@@ -716,6 +824,7 @@ impl ResourcePage {
             action_focus: std::array::from_fn(|_| cx.focus_handle()),
             backend,
             job,
+            node_job: None,
             metrics_job: None,
             next_metrics: std::time::Instant::now(),
             title,
@@ -1657,6 +1766,32 @@ mod mutation_tests {
             })
             .unwrap();
         (handle, page, writes)
+    }
+    #[gpui_kit::test]
+    fn node_rows_keep_base_data_when_metrics_are_missing_stale_or_forbidden(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx|{
+            let resource=*catalog::RESOURCES.iter().find(|r|r.key=="nodes").unwrap();
+            let panel=cx.new(|_|PanelState::default());
+            let mut rows=Rows::new("test".into(),resource,panel,"nodes".into());
+            let node=|name:&str|json!({"metadata":{"name":name,"uid":name},"status":{"allocatable":{"cpu":"4","memory":"4Gi","ephemeral-storage":"20Gi"},"conditions":[{"type":"Ready","status":"False"},{"type":"DiskPressure","status":"True"}]}});
+            let now=chrono::Utc::now();
+            rows.node_metrics=Ok([("a".into(),json!({"timestamp":now,"usage":{"cpu":"250m","memory":"1Gi"}})),("b".into(),json!({"timestamp":now-chrono::Duration::minutes(3),"usage":{"cpu":"1","memory":"1Gi"}})),("c".into(),json!({"timestamp":now,"usage":{"cpu":"invalid","memory":"0"}}))].into());
+            rows.replace(Snapshot{objects:["a","b","c","d"].map(node).to_vec(),status:"Watching".into()});
+            let col=|label:&str|resource.columns().iter().position(|c|*c==label).unwrap();
+            assert_eq!(rows.rows[0].cells[col("CPU")].text,"250m");
+            assert_eq!(rows.rows[0].cells[col("MEM %")].text,"25.0%");
+            assert!(rows.rows[1].cells[col("Metrics")].text.contains("stale"));
+            assert_eq!(rows.rows[2].cells[col("CPU")].number,None);
+            assert_eq!(rows.rows[2].cells[col("MEM")].number,Some(0));
+            assert!(rows.rows[3].cells[col("Metrics")].text.contains("No sample"));
+            rows.node_metrics=Err("Forbidden".into()); rows.apply_metrics();
+            assert!(rows.rows.iter().all(|r|r.cells[col("CPU")].text=="—" && r.cells[col("Metrics")].text=="Forbidden"));
+            assert_eq!(rows.rows[0].cells[col("Ephemeral allocatable")].number,Some(20<<30));
+            assert_eq!(rows.rows[0].cells[col("Status")].text,"NotReady");
+            assert!(rows.rows[0].cells[col("Conditions")].text.contains("DiskPressure"));
+        });
     }
     #[gpui_kit::test]
     fn restart_reviews_hidden_selection_cancel_sends_nothing_and_partial_success_retains_failures(

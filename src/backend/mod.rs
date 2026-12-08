@@ -3,10 +3,12 @@ pub mod config;
 pub mod data;
 mod details;
 pub mod drain;
+pub mod log_io;
 pub mod mutation;
 pub mod overview;
 mod policy;
 pub mod presentation;
+pub mod relations;
 use config::Connection;
 use futures::{AsyncBufReadExt, AsyncReadExt, StreamExt};
 use http::Request;
@@ -54,6 +56,7 @@ pub fn builtin(key: &str) -> Spec {
         "deployments" | "statefulsets" | "daemonsets" | "replicasets" => ("apps", "v1", key),
         "jobs" | "cronjobs" => ("batch", "v1", key),
         "ingresses" | "networkpolicies" => ("networking.k8s.io", "v1", key),
+        "endpointslices" => ("discovery.k8s.io", "v1", key),
         "storageclasses" => ("storage.k8s.io", "v1", key),
         "roles" | "rolebindings" | "clusterroles" | "clusterrolebindings" => {
             ("rbac.authorization.k8s.io", "v1", key)
@@ -188,7 +191,7 @@ impl Backend {
                     policy.register(builtin(resource.key).collection(None));
                 }
             }
-            for kind in ["replicasets", "resourcequotas", "limitranges"] {
+            for kind in ["resourcequotas", "limitranges"] {
                 policy.register(builtin(kind).collection(None));
             }
             for kind in ["pods", "nodes"] {
@@ -366,10 +369,7 @@ impl Backend {
             let result = async {
                 let session = session?;
                 let mut cancellation=session.cancelled.subscribe();
-                let current = session.json(&builtin("pods").item(&object)).await?;
-                details::same_uid(&object, &current)?;
-                let path = format!("{}/log?container={}&previous={}&timestamps={}&follow={}&tailLines=1000", builtin("pods").item(&object), encode(&options.container), options.previous, options.timestamps, options.follow);
-                let mut stream = session.client.request_stream(get(&path)).await.map_err(error)?;
+                let mut stream = session.log_reader(&object,&options,options.follow,Some(1000)).await?;
                 let mut bytes = Vec::new(); let mut chunk = [0u8;8192];
                 loop {
                     let count=tokio::select! {biased; _=cancellation.changed()=>return Err("Disconnected · logs stopped".into()), read=stream.read(&mut chunk)=>read.map_err(|_| "Log stream interrupted")?};
@@ -378,7 +378,7 @@ impl Backend {
                     if bytes.len()>512*1024 {bytes.drain(..bytes.len()-512*1024);}
                     let _=sender.send(Some(Ok(String::from_utf8_lossy(&bytes).into_owned())));
                 }
-                if bytes.is_empty() { let _ = sender.send(Some(Ok("No log lines available".into()))); }
+                if bytes.is_empty() { let _ = sender.send(Some(Ok(String::new()))); }
                 Ok::<(),String>(())
             }.await;
             if let Err(e) = result { let _ = sender.send(Some(Err(e))); }

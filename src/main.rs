@@ -47,6 +47,7 @@ mod data_editor;
 mod desktop;
 mod detail_page;
 mod inspector;
+mod log_tools;
 mod logs;
 mod onboarding;
 mod overview_chart;

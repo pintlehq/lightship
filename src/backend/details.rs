@@ -196,7 +196,10 @@ impl Session {
         if key == "pods" {
             return Ok(vec![object.clone()]);
         }
-        if !matches!(key, "deployments" | "statefulsets" | "daemonsets" | "jobs") {
+        if !matches!(
+            key,
+            "deployments" | "replicasets" | "statefulsets" | "daemonsets" | "jobs"
+        ) {
             return Err("Logs are not supported for this resource type".into());
         }
         let mut owners = HashSet::from([uid.to_string()]);

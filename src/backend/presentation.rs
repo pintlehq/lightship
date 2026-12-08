@@ -96,6 +96,53 @@ pub fn row(cluster: &str, resource: Resource, value: &Value) -> Row {
     for field in resource.fields {
         cells.push(match *field {
             "CPU" | "MEM" => Cell::text("—"),
+            "Ready" if resource.key == "endpointslices" => {
+                let (ready, total) = super::relations::endpoint_counts(value);
+                Cell::formatted(ready as u64, format!("{ready}/{total}"))
+            }
+            "Service" if resource.key == "endpointslices" => {
+                cell(&value["metadata"]["labels"]["kubernetes.io/service-name"])
+            }
+            "Address type" => cell(&value["addressType"]),
+            "Ports" if resource.key == "endpointslices" => {
+                Cell::text(super::relations::ports(value))
+            }
+            "Revision" if resource.key == "replicasets" => {
+                let revision =
+                    &value["metadata"]["annotations"]["deployment.kubernetes.io/revision"];
+                revision
+                    .as_str()
+                    .and_then(|r| r.parse().ok())
+                    .map(Cell::number)
+                    .unwrap_or_else(|| cell(revision))
+            }
+            "Images" => Cell::text(items(&spec["template"]["spec"]["containers"], |c| {
+                text(&c["image"])
+            })),
+            "Ephemeral allocatable" => {
+                let q = &status["allocatable"]["ephemeral-storage"];
+                super::overview::quantity(q)
+                    .map(|v| Cell::formatted(v as u64, text(q)))
+                    .unwrap_or_else(|_| Cell::text("—"))
+            }
+            "Taints" => Cell::text(items(&spec["taints"], |t| {
+                let value = t["value"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!("={v}"))
+                    .unwrap_or_default();
+                format!("{}{value}:{}", text(&t["key"]), text(&t["effect"]))
+            })),
+            "Conditions" => Cell::text(
+                status["conditions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c["type"] != "Ready" && c["status"] != "False")
+                    .map(|c| format!("{} {}", text(&c["type"]), text(&c["status"])))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
             "Ready" | "Containers" => {
                 let (ready, total) = if resource.key == "pods" {
                     (
@@ -139,7 +186,12 @@ pub fn row(cluster: &str, resource: Resource, value: &Value) -> Row {
             "Service" => cell(&spec["serviceName"]),
             "Status" => Cell::text(match resource.key {
                 "nodes" => {
-                    if healthy(value) {
+                    if status["conditions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                    {
                         "Ready".into()
                     } else {
                         "NotReady".into()

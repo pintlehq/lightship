@@ -91,12 +91,13 @@ impl DetailTarget {
     fn logs_supported(&self) -> bool {
         matches!(
             self.key.as_str(),
-            "pods" | "deployments" | "statefulsets" | "daemonsets" | "jobs"
+            "pods" | "replicasets" | "deployments" | "statefulsets" | "daemonsets" | "jobs"
         )
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
+    Relations,
     Overview,
     Data,
     Logs,
@@ -108,8 +109,17 @@ pub struct DetailPage {
     backend: Arc<Backend>,
     pub(crate) detail: Option<Detail>,
     job: Option<Job<Detail>>,
+    relation_job: Option<Job<crate::backend::relations::Relations>>,
+    relations: Option<Result<crate::backend::relations::Relations, String>>,
+    relation_due: std::time::Instant,
+    expanded: std::collections::HashSet<String>,
+    pod_link: Option<(Job<Value>, bool)>,
+    link_error: String,
     pods_job: Option<Job<Vec<Value>>>,
     logs: Option<Job<String>>,
+    history: crate::log_tools::History,
+    download: Entity<crate::log_tools::Download>,
+    anchor: Option<gpui::Pixels>,
     pods: Vec<Value>,
     pod_uid: String,
     options: LogOptions,
@@ -150,11 +160,22 @@ impl DetailPage {
                 }
             }
         });
+        let download = crate::log_tools::Download::new(cx);
+        cx.observe(&download, |_, _, cx| cx.notify()).detach();
         Self {
+            download,
+            history: Default::default(),
+            anchor: None,
             target,
             backend,
             detail: None,
             job,
+            relations: None,
+            relation_job: None,
+            relation_due: std::time::Instant::now(),
+            expanded: Default::default(),
+            pod_link: None,
+            link_error: String::new(),
             pods_job: None,
             logs: None,
             pods: Vec::new(),
@@ -186,6 +207,22 @@ impl DetailPage {
         }
     }
     #[cfg(test)]
+    pub fn set_test_relations(
+        &mut self,
+        data: crate::backend::relations::Relations,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab = DetailTab::Relations;
+        self.expanded = data
+            .groups
+            .iter()
+            .map(|g| string(&g.object["metadata"]["name"]))
+            .collect();
+        self.relations = Some(Ok(data));
+        self.relation_due = std::time::Instant::now() + Duration::from_secs(30);
+        cx.notify();
+    }
+    #[cfg(test)]
     pub fn set_test_detail(&mut self, object: Value, events: Value, cx: &mut Context<Self>) {
         self.job = None;
         self.detail = Some(Detail {
@@ -211,6 +248,7 @@ impl DetailPage {
             return;
         }
         self.visible = visible;
+        self.reset_relation_jobs();
         if !visible {
             if let Some(yaml) = &self.yaml_draft {
                 yaml.update(cx, |yaml, cx| yaml.hide(cx));
@@ -229,11 +267,59 @@ impl DetailPage {
     }
     fn stop_logs(&mut self) {
         self.logs = None;
+        self.history.cancel();
         if !self.log_status.is_empty() {
             self.log_status = "Stopped · choose Start to resume".into();
         }
     }
+    fn reset_relation_jobs(&mut self) {
+        self.relation_job = None;
+        self.pod_link = None;
+        self.link_error.clear();
+        self.relation_due = std::time::Instant::now();
+    }
     fn poll(&mut self, cx: &mut Context<Self>) {
+        if self.visible && self.tab == DetailTab::Relations {
+            if let Some(result) = self.relation_job.as_mut().and_then(Job::take) {
+                self.relations = Some(result);
+                self.relation_job = None;
+                self.relation_due = std::time::Instant::now()
+                    + Duration::from_secs(if self.target.key == "deployments" {
+                        5
+                    } else {
+                        30
+                    });
+                cx.notify();
+            } else if self.relation_job.is_none() && std::time::Instant::now() >= self.relation_due
+            {
+                self.relation_job = Some(self.backend.relations(
+                    &self.target.cluster,
+                    &self.target.key,
+                    self.target.seed.clone(),
+                ));
+            }
+            if let Some((job, logs)) = &mut self.pod_link
+                && let Some(result) = job.take()
+            {
+                match result {
+                    Ok(pod) => {
+                        if let Some(panel) = &self.output {
+                            let (key, obj) = if *logs {
+                                ("logs", Value::Array(vec![pod]))
+                            } else {
+                                ("pods", pod)
+                            };
+                            panel.update(cx, |p, cx| {
+                                p.inspect(self.target.cluster.clone(), key.into(), obj, cx)
+                            });
+                        }
+                    }
+                    Err(err) => self.link_error = err,
+                }
+                self.pod_link = None;
+                cx.notify();
+            }
+        }
         if self
             .yaml_draft
             .as_ref()
@@ -304,6 +390,8 @@ impl DetailPage {
                         .iter()
                         .any(|p| p["metadata"]["uid"] == self.pod_uid)
                     {
+                        self.history = Default::default();
+                        self.log_text.clear();
                         self.pod_uid = self
                             .pods
                             .first()
@@ -327,9 +415,26 @@ impl DetailPage {
             }
             changed = true;
         }
+        changed |= crate::log_tools::restore_anchor(&self.scrolls[1], &mut self.anchor);
+        let before = self.scrolls[1].max_offset().y;
+        if self.history.poll(&mut self.log_text) {
+            self.anchor = Some(before);
+            changed = true;
+        }
         if let Some(result) = self.logs.as_mut().and_then(Job::take) {
             match result {
-                Ok(text) => self.log_text = text,
+                Ok(text) => {
+                    if self.options.follow && crate::log_tools::at_bottom(&self.scrolls[1]) {
+                        self.scrolls[1].scroll_to_bottom();
+                    }
+                    self.log_status = if text.is_empty() {
+                        "No log lines available"
+                    } else {
+                        "Scroll up for older lines"
+                    }
+                    .into();
+                    self.log_text = text;
+                }
                 Err(e) => {
                     self.log_status = e;
                     self.logs = None;
@@ -462,6 +567,7 @@ impl DetailPage {
             .into_any_element()
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reset_relation_jobs();
         self.stop_logs();
         self.pods_job = None;
         self.pods.clear();
@@ -503,6 +609,7 @@ impl DetailPage {
                 yaml.update(cx, |yaml, cx| yaml.hide(cx));
             }
         }
+        self.reset_relation_jobs();
         self.tab = tab;
         if tab == DetailTab::Logs {
             self.load_pods(cx);
@@ -554,6 +661,7 @@ impl DetailPage {
                 self.backend
                     .logs(&self.target.cluster, pod, self.options.clone()),
             );
+            self.history = Default::default();
             self.log_text.clear();
             self.log_status = "Reading logs…".into();
         }
@@ -990,6 +1098,163 @@ impl DetailPage {
             ))
             .into_any_element()
     }
+    fn relations_view(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let mut body = div()
+            .id("resource-relations")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3();
+        let service = self.target.key != "deployments";
+        let single = self.target.key == "endpointslices";
+        let data = match &self.relations {
+            None => return body.child("Loading…").into_any_element(),
+            Some(Err(reason)) => return body.child(reason.clone()).into_any_element(),
+            Some(Ok(data)) => data,
+        };
+        body = body
+            .children(data.summary.iter().cloned())
+            .children(data.pod_error.iter().cloned())
+            .when(!self.link_error.is_empty(), |d| {
+                d.child(self.link_error.clone())
+            });
+        if data.groups.is_empty() {
+            return body
+                .child(if service {
+                    "No EndpointSlices for this Service"
+                } else {
+                    "No owned ReplicaSets"
+                })
+                .into_any_element();
+        }
+        for (idx, group) in data.groups.iter().enumerate() {
+            let obj = group.object.clone();
+            let id = string(&obj["metadata"]["name"]);
+            let show = single || !service || self.expanded.contains(&id);
+            let mut section = div()
+                .flex_shrink_0()
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col();
+            let mut header = div()
+                .px_3()
+                .py_2()
+                .bg(cx.theme().muted)
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center();
+            if service && !single {
+                header = header.child(
+                    Button::new(("slice-expand", idx))
+                        .small()
+                        .ghost()
+                        .accessibility_label(format!("Toggle endpoints in {id}"))
+                        .label(if show { "▾" } else { "▸" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.expanded.remove(&id) {
+                                this.expanded.insert(id.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            header = header.child(div().flex_1().min_w_0().child(group.label.clone()));
+            if !single {
+                let key = if service {
+                    "endpointslices"
+                } else {
+                    "replicasets"
+                };
+                header = header.child(
+                    Button::new(("relation-detail", idx))
+                        .small()
+                        .ghost()
+                        .label("Details")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(panel) = &this.output {
+                                panel.update(cx, |p, cx| {
+                                    p.inspect(
+                                        this.target.cluster.clone(),
+                                        key.into(),
+                                        obj.clone(),
+                                        cx,
+                                    )
+                                });
+                            }
+                        })),
+                );
+            }
+            section = section.child(header);
+            if show {
+                if group.members.is_empty() && data.pod_error.is_none() {
+                    section = section.child(div().px_4().py_2().child(if service {
+                        "No endpoints"
+                    } else {
+                        "No owned Pods"
+                    }));
+                }
+                for (j, member) in group.members.iter().enumerate() {
+                    let mut row = div()
+                        .px_4()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(member.label.clone());
+                    if let Some(pod) = &member.pod {
+                        for (label, logs) in [("Open Pod", false), ("Logs", true)] {
+                            let seed = pod.clone();
+                            row =
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "relation-{idx}-{j}-{label}"
+                                    )))
+                                    .small()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.link_error.clear();
+                                        this.pod_link = Some((
+                                            this.backend
+                                                .resolve_pod(&this.target.cluster, seed.clone()),
+                                            logs,
+                                        ));
+                                        cx.notify();
+                                    })),
+                                );
+                        }
+                    }
+                    section = section.child(row);
+                }
+            }
+            body = body.child(section);
+        }
+        body.into_any_element()
+    }
+    fn older_logs(&mut self, cx: &mut Context<Self>) {
+        if self.history.available(&self.log_text)
+            && let Some(pod) = self.selected_pod().cloned()
+        {
+            self.logs = None;
+            self.log_status = "Browsing history · Start to return to latest".into();
+            self.history.start(
+                &self.backend,
+                &self.target.cluster,
+                (pod, self.options.clone()),
+                4 * 1024 * 1024,
+            );
+            cx.notify();
+        }
+    }
     fn logs_view(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let owner = cx.weak_entity();
         let selected = self
@@ -1038,6 +1303,7 @@ impl DetailPage {
                                                         this.pod_uid = uid.clone();
                                                         this.options.container.clear();
                                                         this.choose_default_container();
+                                                        this.history = Default::default();
                                                         this.log_text.clear();
                                                         cx.notify();
                                                     });
@@ -1062,6 +1328,7 @@ impl DetailPage {
                                             let _ = owner.update(cx, |this, cx| {
                                                 this.stop_logs();
                                                 this.options.container = name.clone();
+                                                this.history = Default::default();
                                                 this.log_text.clear();
                                                 cx.notify();
                                             });
@@ -1077,6 +1344,8 @@ impl DetailPage {
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stop_logs();
+                                this.history = Default::default();
+                                this.log_text.clear();
                                 this.options.previous = !this.options.previous;
                                 cx.notify();
                             })),
@@ -1087,6 +1356,8 @@ impl DetailPage {
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stop_logs();
+                                this.history = Default::default();
+                                this.log_text.clear();
                                 this.options.timestamps = !this.options.timestamps;
                                 cx.notify();
                             })),
@@ -1156,8 +1427,47 @@ impl DetailPage {
                         })),
                 )
             })
-            .child(self.log_status.clone())
-            .child(self.text_scroll("resource-logs", presentation::plain_log(&self.log_text), 1))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("older-detail-logs")
+                            .small()
+                            .label("Load older")
+                            .disabled(!self.history.available(&self.log_text))
+                            .on_click(cx.listener(|this, _, _, cx| this.older_logs(cx))),
+                    )
+                    .child(crate::log_tools::Download::controls(
+                        &self.download,
+                        self.backend.clone(),
+                        self.target.cluster.clone(),
+                        self.selected_pod()
+                            .filter(|_| !self.options.container.is_empty())
+                            .map(|pod| (pod.clone(), self.options.clone()))
+                            .into_iter()
+                            .collect(),
+                        cx,
+                    )),
+            )
+            .child(format!("{}  {}", self.log_status, self.history.status))
+            .child(
+                div()
+                    .id("resource-logs")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scrolls[1])
+                    .p_4()
+                    .on_scroll(cx.listener(|this, event, _, cx| {
+                        if crate::log_tools::near_top(&this.scrolls[1], event) {
+                            this.older_logs(cx)
+                        }
+                    }))
+                    .child(presentation::plain_log(&self.log_text)),
+            )
             .into_any_element()
     }
 }
@@ -1294,6 +1604,7 @@ impl Render for DetailPage {
                     .children(
                         [
                             (DetailTab::Overview, "Overview"),
+                            (DetailTab::Relations, match self.target.key.as_str() {"services"=>"EndpointSlices","endpointslices"=>"Endpoints",_=>"Rollout"}),
                             (DetailTab::Data, "Data"),
                             (DetailTab::Logs, "Logs"),
                             (DetailTab::Yaml, "YAML"),
@@ -1301,7 +1612,7 @@ impl Render for DetailPage {
                         ]
                         .into_iter()
                         .filter(|(tab, _)| {
-                            (*tab != DetailTab::Logs || self.target.logs_supported())
+                            (*tab != DetailTab::Relations || matches!(self.target.key.as_str(),"services"|"deployments"|"endpointslices")) && (*tab != DetailTab::Logs || self.target.logs_supported())
                                 && (*tab != DetailTab::Data
                                     || matches!(self.target.key.as_str(), "secrets" | "configmaps"))
                         })
@@ -1389,6 +1700,7 @@ impl Render for DetailPage {
                     )),
             )
             .child(match self.tab {
+                DetailTab::Relations => self.relations_view(cx),
                 DetailTab::Overview => self.overview(window, cx),
                 DetailTab::Data => self.data_view(window, cx),
                 DetailTab::Logs => self.logs_view(cx),

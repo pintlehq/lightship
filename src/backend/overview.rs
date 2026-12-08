@@ -531,6 +531,43 @@ fn requests(
         Err("Resource requests overflow".into())
     }
 }
+pub type NodeMetrics = std::collections::HashMap<String, Value>;
+impl Backend {
+    pub fn node_metrics(&self, id: &str) -> super::Job<NodeMetrics> {
+        let session = self.session(id);
+        self.job(async move {
+            let mut metrics = NodeMetrics::new();
+            for sample in session?.metric_nodes().await? {
+                if let Some(name) = sample["metadata"]["name"].as_str() {
+                    metrics
+                        .entry(name.to_owned())
+                        .and_modify(|v| *v = Value::Null)
+                        .or_insert(sample);
+                }
+            }
+            Ok(metrics)
+        })
+    }
+}
+pub fn sample_time(node: &Value, metric: &Value, now: DateTime<Utc>) -> Part<DateTime<Utc>> {
+    let timestamp = metric["timestamp"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .ok_or("Metrics timestamp missing or invalid")?;
+    let age = (now - timestamp).num_seconds();
+    if !(-15..=FRESHNESS).contains(&age) {
+        return Err("Node metrics are stale or have a future timestamp".into());
+    }
+    if node["metadata"]["creationTimestamp"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|created| timestamp < created)
+    {
+        return Err("Node metrics predate the current Node".into());
+    }
+    Ok(timestamp)
+}
 fn usage(
     nodes: &Part<Vec<Value>>,
     metrics: &Part<Vec<Value>>,
@@ -557,22 +594,7 @@ fn usage(
             continue;
         }
         let metric = matching[0];
-        let timestamp = metric["timestamp"]
-            .as_str()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.with_timezone(&Utc))
-            .ok_or("Metrics timestamp missing or invalid")?;
-        let age = (now - timestamp).num_seconds();
-        if !(-15..=FRESHNESS).contains(&age) {
-            return Err("Node metrics are stale or have a future timestamp".into());
-        }
-        if node["metadata"]["creationTimestamp"]
-            .as_str()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .is_some_and(|created| timestamp < created)
-        {
-            return Err("Node metrics predate the current Node".into());
-        }
+        let timestamp = sample_time(node, metric, now)?;
         used += quantity(&metric["usage"][resource])
             .map_err(|_| format!("Invalid {resource} metrics"))?;
         times.push(timestamp);

@@ -1,8 +1,7 @@
 # Lightship
 
 A Kubernetes desktop application with YAML apply/editing, workload/Pod restart and Secret/ConfigMap data editing, using the public `pintle_gpui_kit`
-facade. Rust **1.99.0**, GPUI Kit **0.8.1**, and the kit's verified Git revision
-remain pinned. The installed Electron `/Applications/Lightship.app` is a reference;
+facade. The project uses Rust **1.99.0** and GPUI Kit **0.8.1**. The installed Electron `/Applications/Lightship.app` is a reference;
 this application has a separate identity and settings directory.
 
 ## Connect
@@ -214,14 +213,6 @@ There is no Demo mode in the shipped application.
 
 ## Coordinated kit development
 
-The normal build uses the committed Git pin and lockfile. For local kit work only,
-create the ignored `.cargo/config.toml`:
-
-```toml
-[patch."https://github.com/pintlehq/pintle-gpui-kit"]
-pintle-gpui-kit = { path = "../pintle-gpui-kit/crates/pintle-gpui-kit" }
-```
-
-Remove the override and verify a locked build from the published Git revision before
-shipping. Kubernetes clients, credentials, catalog, projections and command wiring
-belong in Lightship; the kit owns shared presentation and workbench behavior.
+Check out `pintle-gpui-kit` beside this repository. Cargo uses the sibling checkout
+for the shared desktop theme, dialogs and resizable workbench used by Gridlane and
+Pingline. Lightship owns its Kubernetes clients, credentials and command wiring.
